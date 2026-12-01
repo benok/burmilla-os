@@ -25,7 +25,7 @@ func (p *projectFactory) Create(c *cli.Context) (project.APIProject, error) {
 }
 
 func beforeApp(c *cli.Context) error {
-	if c.GlobalBool("verbose") {
+	if c.Bool("verbose") {
 		log.SetLevel(log.DebugLevel)
 	}
 	return nil
