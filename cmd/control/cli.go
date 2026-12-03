@@ -25,7 +25,16 @@ func Main() {
 	app.Version = config.Version
 	app.Author = "Project Burmilla\n\tRancher Labs, Inc."
 	app.EnableBashCompletion = true
+	app.Flags = []cli.Flag{
+		cli.BoolFlag{
+			Name:  "debug",
+			Usage: "print debug logs (e.g. network requests) to stderr",
+		},
+	}
 	app.Before = func(c *cli.Context) error {
+		if c.Bool("debug") {
+			log.SetLevel(log.DebugLevel)
+		}
 		if os.Geteuid() != 0 {
 			log.Fatalf("%s: Need to be root", os.Args[0])
 		}
