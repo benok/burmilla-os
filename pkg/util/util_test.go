@@ -83,6 +83,39 @@ func TestMerge(t *testing.T) {
 	assert.Equal(expected, Merge(m0, m1))
 }
 
+func TestMergeNullKeepsLeft(t *testing.T) {
+	assert := require.New(t)
+
+	defaults := map[interface{}]interface{}{
+		"rancher": map[interface{}]interface{}{
+			"repositories": map[interface{}]interface{}{
+				"core": map[interface{}]interface{}{"url": "https://example/os-services"},
+			},
+			"console": "default",
+		},
+	}
+
+	// rancher.repositories with all children commented out
+	user := map[interface{}]interface{}{
+		"rancher": map[interface{}]interface{}{
+			"repositories": nil,
+			"console":      nil,
+			"new":          nil,
+		},
+	}
+
+	expected := map[interface{}]interface{}{
+		"rancher": map[interface{}]interface{}{
+			"repositories": map[interface{}]interface{}{
+				"core": map[interface{}]interface{}{"url": "https://example/os-services"},
+			},
+			"console": "default",
+			"new":     nil,
+		},
+	}
+	assert.Equal(expected, Merge(defaults, user))
+}
+
 func TestCmdLineStr(t *testing.T) {
 	assert := require.New(t)
 

@@ -129,11 +129,18 @@ func Copy(d interface{}) interface{} {
 	}
 }
 
+// Merge returns left overridden by right: maps are merged recursively, other
+// values (scalars, lists) in right replace those in left. A null value in
+// right (e.g. a key whose children are all commented out) keeps the value in
+// left, as compose-go does when merging compose files.
 func Merge(left, right map[interface{}]interface{}) map[interface{}]interface{} {
 	result := MapCopy(left)
 
 	for k, r := range right {
 		if l, ok := left[k]; ok {
+			if r == nil {
+				continue
+			}
 			switch l := l.(type) {
 			case map[interface{}]interface{}:
 				switch r := r.(type) {
