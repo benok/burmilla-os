@@ -1,4 +1,4 @@
-TARGETS := $(shell ls scripts | grep -vE 'clean|run|help|release*|deps')
+TARGETS := $(shell ls scripts | grep -vE 'clean|run|help|release*|deps|disk-images')
 
 .dapper:
 	@echo Downloading dapper
@@ -63,6 +63,10 @@ proxmoxve: .dapper
 	OS_FIRMWARE="false" \
 	APPEND_SYSTEM_IMAGES="burmilla/os-qemuguestagent:v7.2-1" \
 	./.dapper release
+
+# disk images from dist/artifacts/burmillaos.iso, see scripts/disk-images
+images: .dapper
+	./.dapper -m bind disk-images $(DISK_IMAGES)
 
 help:
 	@./scripts/help

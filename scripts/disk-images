@@ -1,0 +1,161 @@
+#!/bin/bash
+# Build disk images for virtual machines and clouds from the ISO in
+# dist/artifacts: boot the ISO in QEMU, install to an empty disk with
+# `ros install` for the target, power off and convert the disk.
+#
+#   make images                    # all targets
+#   make images DISK_IMAGES=proxmox
+#
+# Targets:
+#   proxmox  dist/artifacts/burmillaos-proxmox.qcow2  Proxmox VE cloud-init drive
+#   ec2      dist/artifacts/burmillaos-ec2.img        raw, for EC2 VM Import (no qcow2 support)
+#   esxi     dist/artifacts/burmillaos-esxi.vmdk      streamOptimized, guestinfo cloud-config
+#
+# All images boot with BIOS (MBR + Syslinux), not UEFI.
+set -e
+
+cd $(dirname $0)/..
+
+ISO=${ISO:-dist/artifacts/burmillaos.iso}
+DISK_SIZE=${DISK_SIZE:-4G}
+# installing needs 2 GB: the live ISO runs from memory and 1 GB ends in the
+# OOM killer (an installed system runs with 1 GB)
+QEMU_MEMORY=${QEMU_MEMORY:-2048}
+# without KVM QEMU emulates the CPU, which takes a while
+INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-60m}
+TARGETS=${*:-proxmox ec2 esxi}
+
+WORK=build/disk-images
+
+if [ ! -f "${ISO}" ]; then
+    echo "${ISO} not found, run make release first" >&2
+    exit 1
+fi
+
+# per target: datasources, kernel arguments, cloud-config and output format
+target_config() {
+    case $1 in
+        proxmox)
+            # the cloud-init drive is NoCloud (proxmox) or, with citype
+            # configdrive2, a config drive
+            DATASOURCES="[proxmox,configdrive]"
+            KERNEL_ARGS=""
+            # the default disk is scsi0 on VirtIO SCSI
+            RESIZE_DEVICE=/dev/sda
+            EXTRA_CONFIG="  services_include:
+    qemu-guest-agent: true"
+            FORMAT=qcow2
+            ;;
+        ec2)
+            DATASOURCES="[ec2]"
+            # EC2 shows ttyS0 as the system log. The installer puts its
+            # console=tty0 before the appended arguments, so this one wins.
+            # (install type amazon-ebs-hvm needs an existing partition)
+            KERNEL_ARGS="console=ttyS0"
+            # EBS volumes are NVMe devices on Nitro instances
+            RESIZE_DEVICE=/dev/nvme0n1
+            EXTRA_CONFIG="  modules: [ena]"
+            FORMAT=raw
+            ;;
+        esxi)
+            # guestinfo.cloud-init.data and friends
+            DATASOURCES="[vmware]"
+            KERNEL_ARGS=""
+            RESIZE_DEVICE=/dev/sda
+            EXTRA_CONFIG=""
+            FORMAT=vmdk
+            ;;
+        *)
+            echo "unknown disk image target $1 (proxmox, ec2, esxi)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+build_image() {
+    local target=$1
+    local conf=${WORK}/${target}
+    local disk=${WORK}/${target}.img
+
+    target_config ${target}
+    echo "------------------------ Building the ${target} disk image"
+
+    rm -rf ${conf} ${disk}
+    mkdir -p ${conf}/openstack/latest
+
+    cat > ${conf}/cloud-config.yml << EOF
+#cloud-config
+rancher:
+  resize_device: ${RESIZE_DEVICE}
+${EXTRA_CONFIG}
+EOF
+
+    # Run by the live ISO from the config drive shared with 9p below. Its
+    # log ends up in ${conf}/log and the image counts as installed only if
+    # ${conf}/success exists after QEMU exits.
+    cat > ${conf}/openstack/latest/user_data << EOF
+#!/bin/bash
+set -e
+
+trap "poweroff" EXIT
+
+mount -t 9p -o trans=virtio,version=9p2000.L config-2 /mnt
+
+ros install -d /dev/vda -f --no-reboot --debug \
+    -t generic \
+    -c /mnt/cloud-config.yml \
+    --append "rancher.cloud_init.datasources=${DATASOURCES} ${KERNEL_ARGS}" >> /mnt/log 2>&1
+
+touch /mnt/success
+EOF
+
+    qemu-img create -f raw ${disk} ${DISK_SIZE}
+
+    local accel="-accel tcg"
+    if [ -w /dev/kvm ]; then
+        accel="-enable-kvm -cpu host"
+    fi
+
+    timeout ${INSTALL_TIMEOUT} qemu-system-x86_64 ${accel} \
+        -m ${QEMU_MEMORY} \
+        -smp $(nproc) \
+        -nographic \
+        -serial mon:stdio \
+        -drive if=virtio,file=${disk},format=raw \
+        -boot d -cdrom ${ISO} \
+        -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+        -fsdev local,id=conf,security_model=none,path=$(pwd)/${conf} \
+        -device virtio-9p-pci,fsdev=conf,mount_tag=config-2 \
+        -device virtio-rng-pci \
+        < /dev/null || true
+
+    if [ ! -f ${conf}/success ]; then
+        echo "Installing the ${target} disk image failed, see ${conf}/log" >&2
+        cat ${conf}/log >&2 || true
+        exit 1
+    fi
+
+    local out
+    case ${FORMAT} in
+        qcow2)
+            out=dist/artifacts/burmillaos-${target}.qcow2
+            qemu-img convert -c -O qcow2 ${disk} ${out}
+            ;;
+        vmdk)
+            out=dist/artifacts/burmillaos-${target}.vmdk
+            qemu-img convert -O vmdk -o subformat=streamOptimized ${disk} ${out}
+            ;;
+        raw)
+            out=dist/artifacts/burmillaos-${target}.img
+            cp --sparse=always ${disk} ${out}
+            ;;
+    esac
+    rm -f ${disk}
+
+    echo "------------------------ Built ${out}"
+}
+
+mkdir -p ${WORK} dist/artifacts
+for target in ${TARGETS}; do
+    build_image ${target}
+done
