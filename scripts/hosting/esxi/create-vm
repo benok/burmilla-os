@@ -1,0 +1,106 @@
+#!/bin/sh
+# Create and start a BurmillaOS VM on a standalone ESXi host (no vCenter)
+# from the disk image built with `make images DISK_IMAGES=esxi`
+# (burmillaos-esxi.vmdk). Run it in the ESXi shell; it only needs the
+# datastore and the local commands (vmkfstools, vim-cmd, python3).
+#
+#   scp dist/artifacts/burmillaos-esxi.vmdk root@esxi:/vmfs/volumes/nvme1/bos-images/
+#   scp cloud-config.yml root@esxi:/vmfs/volumes/nvme1/bos-images/
+#   IMAGE=/vmfs/volumes/nvme1/bos-images/burmillaos-esxi.vmdk \
+#   DATASTORE=/vmfs/volumes/nvme1 NAME=bos-test1 NETWORK="VM Network" \
+#   CLOUD_CONFIG=/vmfs/volumes/nvme1/bos-images/cloud-config.yml \
+#     sh create-vm
+#
+# The cloud-config goes to guestinfo.cloud-init.config.data (base64), which
+# the vmware datasource reads; it needs ssh_authorized_keys to log in. The
+# image boots with BIOS only (MBR + Syslinux) and grows its disk, scsi0:0 on
+# PVSCSI, to DISK_SIZE on the first boot (rancher.resize_device: /dev/sda).
+# open-vm-tools is enabled automatically on VMware.
+set -e
+
+: ${IMAGE:?IMAGE must be set to the uploaded burmillaos-esxi.vmdk}
+: ${DATASTORE:?DATASTORE must be set, e.g. /vmfs/volumes/datastore1}
+: ${NAME:?NAME must be set}
+NETWORK=${NETWORK:-VM Network}
+DISK_SIZE=${DISK_SIZE:-32G}
+MEMORY=${MEMORY:-2048}
+CPUS=${CPUS:-2}
+CLOUD_CONFIG=${CLOUD_CONFIG:-}
+POWER_ON=${POWER_ON:-yes}
+
+DIR=${DATASTORE}/${NAME}
+VMX=${DIR}/${NAME}.vmx
+
+if [ -e "${DIR}" ]; then
+    echo "${DIR} already exists, remove the VM first" >&2
+    exit 1
+fi
+if ! esxcli network vswitch standard portgroup list | grep -q "^${NETWORK}  "; then
+    echo "port group ${NETWORK} not found" >&2
+    exit 1
+fi
+if [ -n "${CLOUD_CONFIG}" ] && [ ! -f "${CLOUD_CONFIG}" ]; then
+    echo "${CLOUD_CONFIG} not found" >&2
+    exit 1
+fi
+
+set -x
+
+mkdir "${DIR}"
+# vmkfstools takes the streamOptimized image directly
+vmkfstools -i "${IMAGE}" -d thin "${DIR}/${NAME}.vmdk"
+vmkfstools -X ${DISK_SIZE} "${DIR}/${NAME}.vmdk"
+
+cat > "${VMX}" << EOF
+.encoding = "UTF-8"
+config.version = "8"
+virtualHW.version = "19"
+displayName = "${NAME}"
+guestOS = "other5xlinux-64"
+firmware = "bios"
+numvcpus = "${CPUS}"
+memSize = "${MEMORY}"
+vmci0.present = "TRUE"
+floppy0.present = "FALSE"
+svga.present = "TRUE"
+pciBridge0.present = "TRUE"
+pciBridge4.present = "TRUE"
+pciBridge4.virtualDev = "pcieRootPort"
+pciBridge4.functions = "8"
+pciBridge5.present = "TRUE"
+pciBridge5.virtualDev = "pcieRootPort"
+pciBridge5.functions = "8"
+pciBridge6.present = "TRUE"
+pciBridge6.virtualDev = "pcieRootPort"
+pciBridge6.functions = "8"
+pciBridge7.present = "TRUE"
+pciBridge7.virtualDev = "pcieRootPort"
+pciBridge7.functions = "8"
+hpet0.present = "TRUE"
+scsi0.present = "TRUE"
+scsi0.virtualDev = "pvscsi"
+scsi0:0.present = "TRUE"
+scsi0:0.deviceType = "scsi-hardDisk"
+scsi0:0.fileName = "${NAME}.vmdk"
+ethernet0.present = "TRUE"
+ethernet0.virtualDev = "vmxnet3"
+ethernet0.networkName = "${NETWORK}"
+ethernet0.addressType = "generated"
+tools.syncTime = "FALSE"
+EOF
+
+if [ -n "${CLOUD_CONFIG}" ]; then
+    # busybox on ESXi has no base64
+    data=$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${CLOUD_CONFIG}")
+    cat >> "${VMX}" << EOF
+guestinfo.cloud-init.config.data = "${data}"
+guestinfo.cloud-init.data.encoding = "base64"
+EOF
+fi
+
+vmid=$(vim-cmd solo/registervm "${VMX}")
+if [ "${POWER_ON}" = yes ]; then
+    vim-cmd vmsvc/power.on ${vmid}
+fi
+set +x
+echo "Created VM ${vmid} (${NAME}). Its IP: vim-cmd vmsvc/get.guest ${vmid} | grep ipAddress"
