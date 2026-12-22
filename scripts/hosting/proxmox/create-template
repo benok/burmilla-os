@@ -1,0 +1,80 @@
+#!/bin/bash
+# Create a BurmillaOS VM template on a Proxmox VE node from the disk image
+# built with `make images DISK_IMAGES=proxmox` (burmillaos-proxmox.qcow2),
+# and optionally a test VM cloned from it. Run it as root on the node.
+#
+#   IMAGE=data1:import/burmillaos-proxmox.qcow2 STORAGE=data1 BRIDGE=nat1 \
+#   TEMPLATE_ID=9112 TEMPLATE_NAME=bos300b5 TEMPLATE_POOL=TemplateVMs \
+#   TEST_ID=9113 TEST_NAME=bos300b5-test1 TEST_POOL=Temp \
+#   TEST_CLOUD_CONFIG=local:snippets/bos-cloud-config.yaml \
+#     ./create-template
+#
+# IMAGE is a volume on a storage with the import content type, or an
+# absolute path. Without TEST_ID only the template is created.
+#
+# The image boots with SeaBIOS only (MBR + Syslinux). It expects its disk on
+# scsi0 (rancher.resize_device: /dev/sda grows it to the disk size) and reads
+# the cloud-init drive with the proxmox datasource, which mounts /dev/sr0:
+# keep the cloud-init drive the only CD-ROM.
+#
+# A custom user-data snippet (cicustom user=...) replaces the user-data
+# Proxmox generates, so the Cloud-Init user, password and SSH keys set on the
+# VM are not used then: put ssh_authorized_keys into the snippet.
+set -e
+
+: ${IMAGE:?IMAGE must be set, e.g. local:import/burmillaos-proxmox.qcow2}
+STORAGE=${STORAGE:-local-lvm}
+BRIDGE=${BRIDGE:-vmbr0}
+TEMPLATE_ID=${TEMPLATE_ID:?TEMPLATE_ID must be set}
+TEMPLATE_NAME=${TEMPLATE_NAME:-burmillaos}
+TEMPLATE_POOL=${TEMPLATE_POOL:-}
+MEMORY=${MEMORY:-2048}
+CORES=${CORES:-2}
+
+TEST_ID=${TEST_ID:-}
+TEST_NAME=${TEST_NAME:-${TEMPLATE_NAME}-test}
+TEST_POOL=${TEST_POOL:-}
+TEST_DISK_SIZE=${TEST_DISK_SIZE:-32G}
+TEST_CLOUD_CONFIG=${TEST_CLOUD_CONFIG:-}
+TEST_SSH_KEYS=${TEST_SSH_KEYS:-}
+
+exists() {
+    qm status $1 >/dev/null 2>&1
+}
+
+for id in ${TEMPLATE_ID} ${TEST_ID}; do
+    if exists ${id}; then
+        echo "VM ${id} already exists, remove it first: qm destroy ${id}" >&2
+        exit 1
+    fi
+done
+
+set -x
+
+qm create ${TEMPLATE_ID} --name ${TEMPLATE_NAME} ${TEMPLATE_POOL:+--pool ${TEMPLATE_POOL}} \
+    --ostype l26 --machine q35 --bios seabios \
+    --cpu x86-64-v2-AES --cores ${CORES} --memory ${MEMORY} \
+    --scsihw virtio-scsi-single \
+    --scsi0 ${STORAGE}:0,import-from=${IMAGE},iothread=1,discard=on \
+    --ide2 ${STORAGE}:cloudinit \
+    --boot order=scsi0 \
+    --net0 virtio,bridge=${BRIDGE},firewall=1 \
+    --agent enabled=1 \
+    --serial0 socket \
+    --ipconfig0 ip=dhcp
+# On NFS this warns that chattr +i is not supported, which is harmless.
+qm template ${TEMPLATE_ID}
+
+if [ -z "${TEST_ID}" ]; then
+    exit 0
+fi
+
+qm clone ${TEMPLATE_ID} ${TEST_ID} --name ${TEST_NAME} ${TEST_POOL:+--pool ${TEST_POOL}}
+if [ -n "${TEST_CLOUD_CONFIG}" ]; then
+    qm set ${TEST_ID} --cicustom user=${TEST_CLOUD_CONFIG}
+fi
+if [ -n "${TEST_SSH_KEYS}" ]; then
+    qm set ${TEST_ID} --sshkeys ${TEST_SSH_KEYS}
+fi
+qm resize ${TEST_ID} scsi0 ${TEST_DISK_SIZE}
+qm start ${TEST_ID}
